@@ -1,5 +1,8 @@
+from dotenv import load_dotenv
 import os
 import traceback
+
+load_dotenv()
 
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
@@ -7,15 +10,12 @@ from tavily import TavilyClient
 
 from .config import FALLBACK_PHRASE
 from .retrieval import get_retriever
-
 from chat.models import ChatHistory
 
 
 # ---------------------------------------------------
-# API KEYS
+# GLOBAL INSTANCES
 # ---------------------------------------------------
-
-TAVILY_API_KEY = os.getenv("TAVILY_API_KEY")
 
 _llm = None
 _tavily_client = None
@@ -26,18 +26,19 @@ _tavily_client = None
 # ---------------------------------------------------
 
 prompt = ChatPromptTemplate.from_template(
-    """You are a university assistant.
+    """You are a strict university assistant.
 
-Use:
-1. Previous conversation (if relevant)
-2. Provided knowledge base
+You MUST ONLY answer using the provided context.
 
-Rules:
-- Answer clearly in 3–5 sentences
-- Prefer knowledge base over memory
-- Do not hallucinate
-- If answer not found, say:
+If the answer is not clearly found in the context, respond EXACTLY with:
 "I'm sorry, I could not find that information in the university guidelines."
+
+Do NOT:
+
+* add extra information
+* mention technical issues
+* act conversational
+* invent anything
 
 <context>
 {context}
@@ -49,18 +50,18 @@ Question: {input}
 
 
 # ---------------------------------------------------
-# LLM (FIXED: reuse instance)
+# LLM (CACHED)
 # ---------------------------------------------------
 
 def get_llm():
     global _llm
 
-    if _llm is not None:
+    if _llm:
         return _llm
 
     api_key = os.getenv("GROQ_API_KEY")
     if not api_key:
-        raise RuntimeError("GROQ_API_KEY not set")
+        raise RuntimeError("❌ GROQ_API_KEY not set")
 
     _llm = ChatGroq(
         groq_api_key=api_key,
@@ -73,19 +74,23 @@ def get_llm():
 
 
 # ---------------------------------------------------
-# Tavily (FIXED: no fake fallback key)
+# TAVILY CLIENT (SAFE)
 # ---------------------------------------------------
 
 def get_tavily_client():
     global _tavily_client
 
-    if _tavily_client is not None:
-        return _tavily_client
+    key = os.getenv("TAVILY_API_KEY")
 
-    if not TAVILY_API_KEY:
+    print(f"🔑 Tavily Key Loaded: {key}")
+
+    if not key or "your_" in key:
+        print("❌ Invalid Tavily API Key")
         return None
 
-    _tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
+    # Always reinitialize (avoid stale cache)
+    _tavily_client = TavilyClient(api_key=key)
+
     return _tavily_client
 
 
@@ -103,6 +108,7 @@ def web_search_fallback(question: str):
             include_answer=True,
         )
     except Exception as e:
+        print("❌ Tavily error:", e)
         return f"Web search error: {e}", []
 
     answer = resp.get("answer", "No clear answer found.")
@@ -117,7 +123,7 @@ def web_search_fallback(question: str):
 
 
 # ---------------------------------------------------
-# CHAT MEMORY (SAFE)
+# CHAT MEMORY
 # ---------------------------------------------------
 
 def get_chat_history(limit=3):
@@ -132,20 +138,35 @@ def get_chat_history(limit=3):
             for h in reversed(history)
         ])
 
-    except Exception:
-        # DB should not crash your AI
+    except Exception as e:
+        print("⚠️ Chat history error:", e)
         return ""
 
 
 # ---------------------------------------------------
-# MAIN RAG FUNCTION (FIXED)
+# MAIN RAG FUNCTION
 # ---------------------------------------------------
 
 def answer_question(question: str) -> dict:
+    print("\n==============================")
+    print("📩 Question:", question)
+
     try:
         retriever = get_retriever()
 
-        docs = retriever.invoke(question) if retriever else []
+        # -------------------------
+        # RETRIEVAL
+        # -------------------------
+        try:
+            docs = retriever.invoke(question) if retriever else []
+        except Exception as e:
+            print("❌ Retriever error:", e)
+            docs = []
+
+        print("📄 Docs retrieved:", len(docs))
+        for d in docs:
+            print("---- DOC ----")
+            print(d.page_content[:200])
 
         # -------------------------
         # PDF CONTEXT
@@ -162,7 +183,7 @@ def answer_question(question: str) -> dict:
                 pdf_sources.append(f"{src} (page {page})")
 
         # -------------------------
-        # MEMORY CONTEXT
+        # MEMORY
         # -------------------------
         chat_context = get_chat_history()
 
@@ -177,36 +198,67 @@ Knowledge Base:
 {pdf_context}
 """
 
+        print("🧠 Context length:", len(final_context))
+
         # -------------------------
         # LLM CALL
         # -------------------------
         llm = get_llm()
+        chain = prompt | llm
 
-        formatted_prompt = prompt.invoke({
+        result = chain.invoke({
             "context": final_context,
             "input": question
         })
 
-        result = llm.invoke(formatted_prompt)
-
-        # 🔥 SAFETY CHECK
         if not hasattr(result, "content"):
-            raise ValueError("Invalid LLM response")
+            raise ValueError("❌ Invalid LLM response")
 
         answer = result.content.strip()
+        print("🤖 LLM Answer:", answer[:200])
 
         # -------------------------
-        # FALLBACK LOGIC
+        # STRICT OUTPUT VALIDATION
+        # -------------------------
+        if not answer or len(answer.strip()) < 5:
+            answer = FALLBACK_PHRASE
+
+        # If answer contains irrelevant phrases → reject it
+        bad_patterns = [
+            "technical difficulties",
+            "I'm glad you're here",
+            "I am here to help",
+            "as an AI",
+        ]
+
+        if any(p.lower() in answer.lower() for p in bad_patterns):
+            print("❌ LLM produced garbage → forcing fallback")
+            answer = FALLBACK_PHRASE
+
+        # -------------------------
+        # SMART FALLBACK LOGIC
         # -------------------------
         from_web = False
         web_sources = []
 
-        if not docs or (FALLBACK_PHRASE and FALLBACK_PHRASE in answer):
-            from_web = True
+        use_web = (
+            not docs
+            or len(pdf_context.strip()) < 50
+            or (FALLBACK_PHRASE and FALLBACK_PHRASE in answer)
+        )
+
+        if use_web:
+            print("🌐 Using web search")
 
             web_answer, web_sources = web_search_fallback(question)
 
-            answer = f"{web_answer}\n\n(Note: This answer is from web search.)"
+            # Combine answers instead of replacing blindly
+            if docs:
+                answer = f"{answer}\n\n---\n🌐 Additional Info (Web):\n{web_answer}"
+            else:
+                answer = web_answer
+
+            from_web = True
 
         # -------------------------
         # FINAL RESPONSE
@@ -219,10 +271,11 @@ Knowledge Base:
         }
 
     except Exception as e:
+        print("\n🔥 FULL ERROR TRACE:")
         traceback.print_exc()
 
         return {
-            "answer": "Internal error occurred.",
+            "answer": str(e),   # IMPORTANT: show real error
             "pdf_sources": [],
             "web_sources": [],
             "from_web": False,
